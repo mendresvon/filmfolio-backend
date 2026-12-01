@@ -182,6 +182,18 @@ test("TMDB movie data retains its title and poster path", async () => {
   assert.deepEqual({ movieId: added.movieId, movieTitle: added.movieTitle, posterPath: added.posterPath }, movie);
 });
 
+test("rejects oversized movie metadata and non-string poster paths before storage", async () => {
+  for (const movie of [
+    { movieTitle: "a".repeat(501), posterPath: null },
+    { movieTitle: "Arrival", posterPath: "/" + "a".repeat(500) },
+    { movieTitle: "Arrival", posterPath: { path: "/poster.jpg" } },
+  ]) {
+    const response = await request("POST", "", { movieId: 550, ...movie });
+    assert.equal(response.status, 400);
+    assertNoDatabaseWork();
+  }
+});
+
 test("movie endpoints still require authentication before database work", async () => {
   for (const [method, suffix, body] of [
     ["POST", "", { movieId: 550, movieTitle: "Fight Club" }], ["DELETE", "/123"],
