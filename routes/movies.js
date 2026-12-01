@@ -4,12 +4,15 @@ const axios = require("axios");
 const auth = require("../middleware/auth"); // Keep auth for security
 const createMovieSearchRateLimit = require("../middleware/movieSearchRateLimit");
 const redisConnection = require("../utils/redisClient");
+const { parseMovieId } = require("../validators/movieValidators");
 const {
   MAX_SEARCH_QUERY_CODE_POINTS,
   isSearchQueryTooLong,
 } = require("../utils/movieSearch");
 
 const movieSearchRateLimit = createMovieSearchRateLimit(redisConnection);
+const MAX_SEARCH_PAGE = 500;
+const TMDB_TIMEOUT_MS = 7000;
 
 function validateSearchQuery(req, res, next) {
   const query = req.query.query;
@@ -24,6 +27,13 @@ function validateSearchQuery(req, res, next) {
     });
   }
 
+  const page = req.query.page === undefined ? 1 : parseMovieId(req.query.page);
+  if (page === null || page > MAX_SEARCH_PAGE) {
+    return res.status(400).json({ msg: `Page must be an integer from 1 to ${MAX_SEARCH_PAGE}` });
+  }
+
+  res.locals.movieSearch = { query: query.trim(), page };
+
   return next();
 }
 
@@ -31,9 +41,9 @@ function validateSearchQuery(req, res, next) {
 // @desc    Search movies from TMDB with Redis caching
 // @access  Private
 router.get("/search", auth, validateSearchQuery, movieSearchRateLimit, async (req, res) => {
-  const query = req.query.query;
+  const { query, page } = res.locals.movieSearch;
 
-  const cacheKey = `movies:search:${query.toLowerCase().trim()}`;
+  const cacheKey = `movies:search:v2:${page}:${query.toLowerCase()}`;
 
   // Try the cache first, but only if Redis is available
   let cachedData = null;
@@ -47,16 +57,16 @@ router.get("/search", auth, validateSearchQuery, movieSearchRateLimit, async (re
   }
 
   if (cachedData) {
-    console.log(`Cache Hit for: ${query}`);
     try {
-      const cachedMovies = JSON.parse(cachedData);
-      if (!Array.isArray(cachedMovies)) {
-        throw new TypeError("Cached movie search data must be an array");
+      const cached = JSON.parse(cachedData);
+      if (!Array.isArray(cached?.movies) || !Number.isInteger(cached.totalPages) ||
+          cached.totalPages < 0 || cached.totalPages > MAX_SEARCH_PAGE) {
+        throw new TypeError("Invalid cached movie search data");
       }
-      return res.json(cachedMovies);
+      return res.set("X-Total-Pages", String(cached.totalPages)).json(cached.movies);
     } catch {
       // Treat corrupt cache data as a miss so one bad entry cannot break search.
-      console.warn(`Invalid cached movie search data for: ${query}`);
+      console.warn("Invalid cached movie search data");
       try {
         await redisConnection.client.del(cacheKey);
       } catch (redisError) {
@@ -65,39 +75,38 @@ router.get("/search", auth, validateSearchQuery, movieSearchRateLimit, async (re
     }
   }
 
-  // Cache miss or Redis unavailable - fetch from TMDB
-  console.log(`Cache Miss for: ${query}. Fetching from TMDB...`);
-
+  const signal = AbortSignal.timeout(TMDB_TIMEOUT_MS);
   try {
-    const tmdbUrl = `https://api.themoviedb.org/3/search/movie?api_key=${
-      process.env.TMDB_API_KEY
-    }&query=${encodeURIComponent(query)}`;
-
-    const response = await axios.get(tmdbUrl);
-
-    // Format data for frontend and remove entries without posters
-    const formattedMovies = response.data.results
-      .filter((movie) => movie.poster_path)
-      .map((movie) => ({
-        id: movie.id,
-        title: movie.title,
-        posterPath: movie.poster_path,
-        releaseDate: movie.release_date,
-      }));
+    const { data } = await axios.get("https://api.themoviedb.org/3/search/movie", {
+      params: { api_key: process.env.TMDB_API_KEY, query, page },
+      signal,
+    });
+    const movies = data.results.map((movie) => ({
+      id: movie.id,
+      title: movie.title,
+      posterPath: movie.poster_path ?? null,
+      releaseDate: movie.release_date,
+    }));
+    const totalPages = Number.isInteger(data.total_pages)
+      ? Math.min(Math.max(data.total_pages, 0), MAX_SEARCH_PAGE)
+      : page;
 
     // Try to cache the results, but only if Redis is available
     if (redisConnection.isAvailable) {
       try {
-        await redisConnection.client.set(cacheKey, JSON.stringify(formattedMovies), "EX", 3600);
+        await redisConnection.client.set(cacheKey, JSON.stringify({ movies, totalPages }), "EX", 3600);
       } catch (redisError) {
         console.warn(`Failed to cache results: ${redisError.message}`);
       }
     }
 
-    res.json(formattedMovies);
+    res.set("X-Total-Pages", String(totalPages)).json(movies);
   } catch (error) {
+    if (signal.aborted) {
+      return res.status(504).json({ msg: "Movie search timed out. Please try again." });
+    }
     console.error("TMDB API Error:", error.message);
-    res.status(500).json({ error: "Failed to fetch movies" });
+    res.status(502).json({ msg: "Movie search is unavailable. Please try again." });
   }
 });
 

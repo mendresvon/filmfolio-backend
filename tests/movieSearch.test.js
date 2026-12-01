@@ -15,13 +15,17 @@ let redisDeleteCalls = 0;
 let tmdbCalls = 0;
 let cachedData = null;
 let failRedisDelete = false;
+let tmdbData = { results: [] };
+let tmdbRequest;
+let cacheKey;
 const rateLimitBuckets = new Map();
 
 const originalAxiosGet = axios.get;
 
 Object.defineProperty(redisConnection, "client", {
   value: {
-    async get() {
+    async get(key) {
+      cacheKey = key;
       redisGetCalls += 1;
       return cachedData;
     },
@@ -51,9 +55,10 @@ Object.defineProperty(redisConnection, "client", {
 });
 Object.defineProperty(redisConnection, "isAvailable", { value: true });
 
-axios.get = async function getTmdbForTest() {
+axios.get = async function getTmdbForTest(url, options) {
   tmdbCalls += 1;
-  return { data: { results: [] } };
+  tmdbRequest = { url, ...options };
+  return { data: tmdbData };
 };
 
 const app = express();
@@ -73,9 +78,10 @@ after(async () => {
   axios.get = originalAxiosGet;
 });
 
-async function search(query, authToken = token) {
+async function search(query, authToken = token, page) {
   const url = new URL("/api/movies/search", `http://127.0.0.1:${server.address().port}`);
   if (query !== undefined) url.searchParams.set("query", query);
+  if (page !== undefined) url.searchParams.set("page", page);
 
   return fetch(url, {
     headers: { Authorization: `Bearer ${authToken}` },
@@ -93,7 +99,45 @@ test("rejects missing and empty queries before Redis or TMDB work", async () => 
   assert.equal(tmdbCalls, 0);
 });
 
+test("returns the requested page with posterless movies and total pages", async (t) => {
+  t.after(() => {
+    tmdbData = { results: [] };
+  });
+  tmdbData = { results: [{ id: 123, title: "A & B", poster_path: null }], total_pages: 700 };
+  const response = await search(" A & B ", token, 2);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("X-Total-Pages"), "500");
+  assert.deepEqual(await response.json(), [{ id: 123, title: "A & B", posterPath: null }]);
+  assert.equal(tmdbRequest.params.page, 2);
+  assert.equal(tmdbRequest.params.query, "A & B");
+  assert.ok(tmdbRequest.signal instanceof AbortSignal);
+  assert.equal(cacheKey, "movies:search:v2:2:a & b");
+});
+
+test("rejects invalid page numbers before accessing Redis or TMDB", async () => {
+  const callsBefore = [redisGetCalls, tmdbCalls];
+  for (const page of [0, 501, "2.5", ""]) {
+    const response = await search("Arrival", token, page);
+    assert.equal(response.status, 400);
+  }
+  assert.deepEqual([redisGetCalls, tmdbCalls], callsBefore);
+});
+
+test("keeps page metadata when returning cached results", async (t) => {
+  t.after(() => { cachedData = null; });
+  const callsBefore = tmdbCalls;
+  const movies = [{ id: 1, title: "Cached title", posterPath: null }];
+  cachedData = JSON.stringify({ movies, totalPages: 3 });
+  const response = await search("Cached", token, 2);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("X-Total-Pages"), "3");
+  assert.deepEqual(await response.json(), movies);
+  assert.equal(tmdbCalls, callsBefore);
+});
+
 test("accepts a query at the maximum length", async () => {
+  redisGetCalls = 0;
+  tmdbCalls = 0;
   for (const query of [
     "a".repeat(MAX_SEARCH_QUERY_CODE_POINTS),
     "😀".repeat(MAX_SEARCH_QUERY_CODE_POINTS),

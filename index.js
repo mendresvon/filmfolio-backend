@@ -14,7 +14,7 @@ if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
 app.set("trust proxy", trustProxyHops);
 
 // middleware
-app.use(cors());
+app.use(cors({ exposedHeaders: ["X-Total-Pages"] }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
