@@ -129,7 +129,7 @@ router.post("/:id/movies", auth, async (req, res) => {
           movies: { movieId, movieTitle, posterPath, createdAt: new Date() },
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!watchlist) {
@@ -197,7 +197,7 @@ router.put(
       watchlist = await Watchlist.findByIdAndUpdate(
         req.params.id,
         { $set: watchlistFields },
-        { new: true }
+        { returnDocument: "after" }
       );
 
       if (!watchlist) return res.status(404).json({ msg: "Watchlist not found" });

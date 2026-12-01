@@ -84,7 +84,7 @@ test("PUT still updates an owned watchlist with a valid ID", async () => {
   mock.method(Watchlist, "findByIdAndUpdate", async (id, update, options) => {
     assert.equal(id, watchlistId);
     assert.deepEqual(update, { $set: { name: "Updated watchlist" } });
-    assert.deepEqual(options, { new: true });
+    assert.deepEqual(options, { returnDocument: "after" });
     return { _id: id, user: userId, ...update.$set };
   });
   const response = await request("PUT", watchlistId);
