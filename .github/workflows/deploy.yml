@@ -1,36 +1,102 @@
-name: Production Deployment
+name: Backend checks and production deployment
 
 on:
+  pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  deploy:
+  check:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Check container startup against MongoDB
+        run: |
+          docker build -t filmfolio-ci .
+          docker network create filmfolio-ci
+          trap 'docker rm -f filmfolio-ci-api filmfolio-ci-db >/dev/null 2>&1 || true; docker network rm filmfolio-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name filmfolio-ci-db --network filmfolio-ci mongo:8
+          docker run -d --name filmfolio-ci-api --network filmfolio-ci -p 127.0.0.1:8080:8080 \
+            -e PORT=8080 -e MONGO_URI=mongodb://filmfolio-ci-db:27017/filmfolio-ci filmfolio-ci
+          if ! curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 2 --max-time 5 \
+              http://127.0.0.1:8080/api/keep-alive; then
+            docker logs filmfolio-ci-api
+            exit 1
+          fi
 
-      - name: Auth with Google Cloud
-        uses: google-github-actions/auth@v2
+  deploy:
+    if: github.event_name == 'push'
+    needs: check
+    runs-on: ubuntu-latest
+    concurrency:
+      group: filmfolio-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || secrets.GCP_PROJECT_ID }}
+      REGION: asia-east1
+      SERVICE: filmfolio-backend
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Authenticate with Workload Identity Federation
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_DEPLOY_SERVICE_ACCOUNT != ''
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Authenticate with existing key during migration
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || vars.GCP_DEPLOY_SERVICE_ACCOUNT == ''
+        uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
 
-      - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@v3
 
-      - name: Build and Push Container
-        run: |
-          gcloud builds submit \
-            --tag gcr.io/${{ secrets.GCP_PROJECT_ID }}/backend:${{ github.sha }} \
-            --region asia-east1 .
+      - name: Build and push image
+        run: gcloud builds submit --tag "gcr.io/$GCP_PROJECT_ID/backend:$GITHUB_SHA" --region "$REGION" .
 
-      - name: Deploy to Cloud Run
+      - name: Verify new revision before routing traffic
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
         run: |
-          gcloud run deploy filmfolio-backend \
-            --image gcr.io/${{ secrets.GCP_PROJECT_ID }}/backend:${{ github.sha }} \
-            --region asia-east1 \
-            --platform managed \
-            --allow-unauthenticated \
-            --set-env-vars MONGO_URI='${{ secrets.MONGO_URI }}',JWT_SECRET='${{ secrets.JWT_SECRET }}',TMDB_API_KEY='${{ secrets.TMDB_API_KEY }}',REDIS_URL='${{ secrets.REDIS_URL }}'
+          : "${MONGO_URI:?Missing MongoDB connection string}"
+          : "${JWT_SECRET:?Missing JWT signing key}"
+          : "${TMDB_API_KEY:?Missing TMDB API key}"
+          env_file=$(mktemp "$RUNNER_TEMP/filmfolio-env.XXXXXX.yaml")
+          trap 'rm -f "$env_file"' EXIT
+          jq -n '{MONGO_URI: env.MONGO_URI, JWT_SECRET: env.JWT_SECRET, TMDB_API_KEY: env.TMDB_API_KEY, REDIS_URL: env.REDIS_URL}' > "$env_file"
+
+          tag="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gcloud run deploy "$SERVICE" --image "gcr.io/$GCP_PROJECT_ID/backend:$GITHUB_SHA" \
+            --region "$REGION" --platform managed --allow-unauthenticated \
+            --env-vars-file "$env_file" --no-traffic --tag "$tag"
+
+          target=$(gcloud run services describe "$SERVICE" --region "$REGION" --format=json | \
+            jq -er --arg tag "$tag" '.status.traffic[] | select(.tag == $tag)')
+          url=$(jq -er '.url' <<< "$target")
+          revision=$(jq -er '.revisionName' <<< "$target")
+
+          if ! curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 3 --max-time 10 \
+              "$url/api/keep-alive"; then
+            gcloud run services update-traffic "$SERVICE" --region "$REGION" --remove-tags "$tag" || true
+            exit 1
+          fi
+
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" \
+            --to-revisions "$revision=100" --remove-tags "$tag"
