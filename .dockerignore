@@ -2,4 +2,7 @@ node_modules
 npm-debug.log
 .git
 .env
+.env.*
+gha-creds-*.json
+.DS_Store
 Dockerfile

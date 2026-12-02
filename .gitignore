@@ -1,7 +1,9 @@
 node_modules
 # Keep environment variables out of version control
 .env
-
-/generated/prisma
+.env.*
+!.env.example
+gha-creds-*.json
+.DS_Store
 
 /generated/prisma
