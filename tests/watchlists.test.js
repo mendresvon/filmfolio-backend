@@ -170,7 +170,7 @@ for (const movieId of [550, "550", "00550", 1, Number.MAX_SAFE_INTEGER]) {
     assert.deepEqual(calls.adds[0].filter, buildAddMovieFilter({
       watchlistId: "list-1", userId: "test-user", movieId: Number(movieId),
     }));
-    assert.deepEqual(calls.adds[0].options, { new: true });
+    assert.deepEqual(calls.adds[0].options, { returnDocument: "after" });
   });
 }
 
