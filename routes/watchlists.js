@@ -1,6 +1,6 @@
 const express = require("express");
 const router = express.Router();
-const { check, validationResult } = require("express-validator");
+const { validationResult } = require("express-validator");
 const auth = require("../middleware/auth");
 const Watchlist = require("../models/Watchlist");
 const { parseMovieId } = require("../validators/movieValidators");
@@ -11,6 +11,7 @@ const {
 const {
   createWatchlistNameValidator,
   updateWatchlistNameValidator,
+  watchlistDescriptionValidator,
 } = require("../validators/watchlistValidators");
 
 // create watchlist
@@ -19,8 +20,7 @@ router.post(
   [
     auth,
     createWatchlistNameValidator,
-    check("name", "Name must be under 100 characters").isLength({ max: 100 }),
-    check("description", "Description must be under 500 characters").optional().isLength({ max: 500 }),
+    watchlistDescriptionValidator,
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -94,6 +94,12 @@ router.post("/:id/movies", auth, async (req, res) => {
   if (typeof movieTitle !== "string" || movieTitle.trim().length === 0) {
     return res.status(400).json({ msg: "movieTitle must be a nonempty string" });
   }
+  if (movieTitle.length > 500) {
+    return res.status(400).json({ msg: "movieTitle must be 500 characters or fewer" });
+  }
+  if (posterPath != null && (typeof posterPath !== "string" || posterPath.length > 500)) {
+    return res.status(400).json({ msg: "posterPath must be a string of 500 characters or fewer" });
+  }
 
   try {
     // first check if watchlist exists, is owned by user, and has room
@@ -163,7 +169,7 @@ router.put(
   [
     auth,
     updateWatchlistNameValidator,
-    check("description", "Description must be under 500 characters").optional().isLength({ max: 500 }),
+    watchlistDescriptionValidator,
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -171,7 +177,7 @@ router.put(
       return res.status(400).json({ errors: errors.array() });
     }
 
-    const { name, description } = req.body;
+    const { name, description } = req.body || {};
 
     // build update object
     const watchlistFields = {};
@@ -193,6 +199,8 @@ router.put(
         { $set: watchlistFields },
         { new: true }
       );
+
+      if (!watchlist) return res.status(404).json({ msg: "Watchlist not found" });
 
       res.json(watchlist);
     } catch (err) {

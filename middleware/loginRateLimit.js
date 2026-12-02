@@ -14,10 +14,10 @@ const INCREMENT_SCRIPT = `
   return { count, ttl }
 `;
 
-function makeKey(ip) {
+function makeKey(ip, action) {
   const address = typeof ip === "string" && ip.trim() ? ip.trim() : "unknown";
   const digest = createHash("sha256").update(address).digest("hex");
-  return `rate-limit:login:${digest}`;
+  return `rate-limit:${action}:${digest}`;
 }
 
 function incrementLocalCounter(counters, key, now, windowMs) {
@@ -43,16 +43,22 @@ function incrementLocalCounter(counters, key, now, windowMs) {
 
 function createLoginRateLimit(
   redisConnection,
-  { maxAttempts = MAX_ATTEMPTS, windowMs = WINDOW_MS, now = Date.now } = {}
+  {
+    maxAttempts = MAX_ATTEMPTS,
+    windowMs = WINDOW_MS,
+    now = Date.now,
+    action = "login",
+    message = "Too many login attempts. Please try again later.",
+  } = {}
 ) {
   const localCounters = new Map();
   let warnedAboutRedis = false;
 
   return async function loginRateLimit(req, res, next) {
-    const key = makeKey(req.ip || req.socket?.remoteAddress);
+    const key = makeKey(req.ip || req.socket?.remoteAddress, action);
     const client = redisConnection?.client ?? redisConnection ?? null;
     const redisIsAvailable =
-      client &&
+      typeof client?.eval === "function" &&
       (typeof redisConnection?.isAvailable !== "boolean" || redisConnection.isAvailable);
 
     let counter;
@@ -63,7 +69,7 @@ function createLoginRateLimit(
         counter = { count: Number(count), resetMs: Number(resetMs) };
       } catch (error) {
         if (!warnedAboutRedis) {
-          console.warn(`Login rate limiter using local fallback: ${error.message}`);
+          console.warn(`${action} rate limiter using local fallback: ${error.message}`);
           warnedAboutRedis = true;
         }
       }
@@ -75,9 +81,7 @@ function createLoginRateLimit(
 
     if (counter.count > maxAttempts) {
       res.set("Retry-After", String(Math.max(1, Math.ceil(counter.resetMs / 1000))));
-      return res.status(429).json({
-        msg: "Too many login attempts. Please try again later.",
-      });
+      return res.status(429).json({ msg: message });
     }
 
     return next();

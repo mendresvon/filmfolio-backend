@@ -8,9 +8,14 @@ const User = require("../models/User");
 delete process.env.REDIS_URL;
 process.env.JWT_SECRET = "auth-test-secret";
 const redisConnection = require("../utils/redisClient");
-// Keep these route tests independent of the login attempt limit.
+let registrationLimited = false;
 Object.defineProperty(redisConnection, "client", {
-  value: { eval: async () => [1, 900000] },
+  value: {
+    eval: async (_script, _numKeys, key) => [
+      registrationLimited && key.startsWith("rate-limit:register:") ? 11 : 1,
+      900000,
+    ],
+  },
 });
 Object.defineProperty(redisConnection, "isAvailable", { value: true });
 
@@ -29,6 +34,7 @@ before(async () => {
 });
 
 beforeEach(() => {
+  registrationLimited = false;
   reads = [];
   saves = [];
   mock.method(User, "findOne", async (query) => {
@@ -60,7 +66,9 @@ async function assertInvalid(path, body, field) {
   const response = await request(path, body);
   assert.equal(response.status, 400, JSON.stringify(body));
   const result = await response.json();
-  assert.ok(result.errors?.some((error) => error.path === field), JSON.stringify(result));
+  const error = result.errors?.find((item) => item.path === field);
+  assert.ok(error, JSON.stringify(result));
+  if (field === "password") assert.equal(Object.hasOwn(error, "value"), false);
   assert.deepEqual(reads, [], "Invalid input must not query users");
   assert.deepEqual(saves, [], "Invalid input must not save users");
 }
@@ -91,6 +99,24 @@ for (const path of ["/register", "/login"]) {
 
 test("registration still enforces a six-character minimum", async () => {
   await assertInvalid("/register", { email, password: "12345" }, "password");
+});
+
+test("registration rejects passwords longer than 72 UTF-8 bytes", async () => {
+  await assertInvalid("/register", { email, password: "密".repeat(25) }, "password");
+  const response = await request("/register", { email, password: "密".repeat(24) });
+  assert.equal(response.status, 201);
+});
+
+test("registration rate limit blocks database access and has its own counter", async () => {
+  registrationLimited = true;
+  const response = await request("/register", { email, password });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), "900");
+  assert.deepEqual(reads, []);
+  assert.deepEqual(saves, []);
+  const login = await request("/login", { email, password });
+  assert.equal(login.status, 400);
+  assert.deepEqual(reads, [{ email }]);
 });
 
 test("registration accepts valid credentials and hashes the exact password", async () => {
