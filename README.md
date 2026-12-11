@@ -11,7 +11,7 @@ Express and MongoDB API for [FilmFolio](https://github.com/mendresvon/FilmFolio)
 
 ## API
 
-Every route except register and login needs `Authorization: Bearer <token>`.
+Every route except register, login, `/api/keep-alive` and `/` needs `Authorization: Bearer <token>`.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -25,7 +25,7 @@ Every route except register and login needs `Authorization: Bearer <token>`.
 | DELETE | `/api/watchlists/:id` | Delete a watchlist. |
 | POST | `/api/watchlists/:id/movies` | Add `{ movieId, movieTitle, posterPath }`. One atomic update rejects duplicates and caps a list at 500 movies. |
 | DELETE | `/api/watchlists/:watchlistId/movies/:movieId` | Remove a movie with `$pull`. |
-| GET | `/api/keep-alive` | Returns 200 only when the MongoDB connection is ready. CI and the deploy job use it as the health check. |
+| GET | `/api/keep-alive` | Public. Returns 200 only when the MongoDB connection is ready. CI and the deploy job use it as the health check. |
 
 ## Project layout
 
@@ -38,6 +38,8 @@ validators/       movie ID and watchlist input checks
 utils/            Redis client, search limits, watchlist update queries
 tests/            route tests (node:test)
 ```
+
+Unit tests sit next to the code as `*.test.js` files in `middleware/`, `utils/` and `validators/`. `npm test` runs all of them.
 
 ## Running locally
 
@@ -80,4 +82,9 @@ docker run -p 3001:8080 --env-file .env -e PORT=8080 filmfolio-backend
 2. On `main` only: build with Cloud Build, tag the image with the commit SHA, and deploy a Cloud Run revision in `asia-east1` with no traffic.
 3. Call `/api/keep-alive` on the new revision, and move 100% of traffic only if it passes.
 
-The job signs in to Google Cloud with Workload Identity Federation when the `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_DEPLOY_SERVICE_ACCOUNT` variables are set, and uses the older `GCP_SA_KEY` secret otherwise. Runtime secrets are `MONGO_URI`, `JWT_SECRET`, `TMDB_API_KEY` and `REDIS_URL`.
+To run it in a fork, set these under `Settings > Secrets and variables > Actions`:
+
+- `GCP_PROJECT_ID` (variable or secret): the Google Cloud project. The image path and deploy depend on it.
+- `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_DEPLOY_SERVICE_ACCOUNT` (variables): when both are set, the job signs in with Workload Identity Federation.
+- `GCP_SA_KEY` (secret): the older service-account key, used only when the two variables are missing. After a federated deploy succeeds, revoke the key and delete the secret.
+- `MONGO_URI`, `JWT_SECRET`, `TMDB_API_KEY` (secrets, required) and `REDIS_URL` (secret): runtime configuration passed to Cloud Run.
