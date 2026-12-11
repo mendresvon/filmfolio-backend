@@ -147,6 +147,19 @@ test("login accepts valid credentials and returns a signed five-hour token", asy
   assert.deepEqual(saves, []);
 });
 
+test("login returns 500 when the token cannot be signed", async () => {
+  mock.method(User, "findOne", async () => ({ id: "test-user", password: hashedPassword }));
+  const secret = process.env.JWT_SECRET;
+  delete process.env.JWT_SECRET;
+  mock.method(console, "error", () => {});
+  try {
+    const response = await request("/login", { email, password });
+    assert.equal(response.status, 500);
+  } finally {
+    process.env.JWT_SECRET = secret;
+  }
+});
+
 test("login still rejects an incorrect string password", async () => {
   mock.method(User, "findOne", async () => ({ id: "test-user", password: hashedPassword }));
   const response = await request("/login", { email, password: "incorrect" });

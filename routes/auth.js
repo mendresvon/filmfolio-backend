@@ -107,10 +107,10 @@ router.post(
 
       // sign token
       const payload = { user: { id: user.id } };
-      jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: "5h" }, (err, token) => {
-        if (err) throw err;
-        res.json({ token });
-      });
+      // Sign synchronously so every signing error reaches the catch below;
+      // a throw inside the callback form could escape it.
+      const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: "5h" });
+      res.json({ token });
     } catch (err) {
       console.error(err.message);
       res.status(500).send("Server Error");
